@@ -42,7 +42,7 @@ class GeminiService:
     def _build_contents(self, extracted_text: str, pdf_bytes: bytes, has_text: bool) -> list:
         prompt = (
             "You are a Forensic Financial Auditor. Analyze the contract.\n"
-            "Note: Personal data may be redacted using typed placeholders such as [PERSON_1], [EMAIL_1], [PHONE_1], [PAN_1], [AADHAAR_1], [SSN_1], [IFSC_1], [CARD_1], [BANK_ACCOUNT_1], [ADDRESS_1], or [EMPLOYER_1]. Refer to placeholders generically (e.g., 'the Borrower') without inventing personal details.\n"
+            "Note: Personal data may be redacted using typed placeholders such as [PERSON_1], [EMAIL_1], [PHONE_1], [PAN_1], [AADHAAR_1], [SSN_1], [PASSPORT_1], [GOVT_ID_1], [TAX_ID_1], [DRIVING_LICENSE_1], [VOTER_ID_1], [IBAN_1], [IFSC_1], [CARD_1], [BANK_ACCOUNT_1], [ADDRESS_1], or [EMPLOYER_1]. Refer to placeholders generically (e.g., 'the Borrower') without inventing personal details.\n"
             "1. Extract exact Principal Amount (number), APR/Interest Rate (number, e.g. 14.5), and Loan Term in months (integer).\n"
             "2. Identify Currency (ISO 3-letter code, e.g. INR, USD, EUR, GBP, JPY, CAD, AUD, CHF, BRL, SGD, AED, CNY) and currency symbol. Default to INR and ₹ if not specified.\n"
             "3. Identify 3 'Hidden Gotchas' or predatory fine-print terms (prepayment penalties, surge default rates, arbitration mandates).\n"

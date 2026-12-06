@@ -33,7 +33,7 @@ True Cost Portal enforces both **privacy isolation** and **mathematical determin
 
 ### 1. Zero-Cost Two-Layer Local PII Redaction Pipeline
 - **100% Client-Side Execution (`lib/piiRedactor.ts`, `lib/pdfExtractor.ts`):** Runs completely inside the browser using custom financial patterns + `compromise` NLP without external cloud DLP APIs.
-- **Layer 1 (Pattern & Checksum):** Scrubs emails, context-anchored bank accounts and loan IDs (`Account No`, `A/C`, `Loan ID`, `CIF`), Luhn-validated credit/debit cards, Aadhaar, PAN, IFSC, SSN, and Indian/international phone numbers while explicitly protecting principal amounts, APRs, and tenures from false positives.
+- **Layer 1 (Multi-Country Pattern & Checksum):** Covers all 12 supported currency regions (`INR`, `USD`, `EUR`, `GBP`, `JPY`, `CAD`, `AUD`, `CHF`, `BRL`, `SGD`, `AED`, `CNY`), redacting emails, phones, Passports, Driving Licenses, IBANs (ISO 13616 Mod-97), SWIFT/IFSC/BSB/Sort Codes/Routing numbers, Aadhaar & VID, PAN, SSN, UK NINO, Canada SIN (Luhn), Singapore NRIC/FIN, China 18-digit Resident ID (Mod 11-2), Swiss AHV, UAE Emirates ID, Brazil CPF/CNPJ, Australian TFN/Medicare, Japanese My Number, Indian Voter ID, and Luhn-validated payment cards—while explicitly shielding principal amounts, APRs, and tenures from false positives.
 - **Layer 2 (Local NLP + Contextual Loan NER):** Combines `compromise` entity detection with loan-role, honorific, street address, and employer extractors tailored for both Indian and international agreements.
 - **Interactive Preview & Scanned PDF Guard (`components/PiiPreviewModal.tsx`):**
   - **Pre-Analyze Review Toggle:** Optionally inspect and manually edit scrubbed text before clicking **Analyze Scrubbed Text**.
