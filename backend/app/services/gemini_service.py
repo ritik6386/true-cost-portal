@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from typing import AsyncGenerator
@@ -9,6 +10,8 @@ from app.core.config import settings
 from app.schemas.analysis import ExtractedContractTerms
 
 logger = logging.getLogger(__name__)
+
+PER_MODEL_TIMEOUT_SECONDS = 20.0
 
 class GeminiService:
     """
@@ -39,6 +42,7 @@ class GeminiService:
     def _build_contents(self, extracted_text: str, pdf_bytes: bytes, has_text: bool) -> list:
         prompt = (
             "You are a Forensic Financial Auditor. Analyze the contract.\n"
+            "Note: Personal data may be redacted using typed placeholders such as [PERSON_1], [EMAIL_1], [PHONE_1], [PAN_1], [AADHAAR_1], [SSN_1], [IFSC_1], [CARD_1], [BANK_ACCOUNT_1], [ADDRESS_1], or [EMPLOYER_1]. Refer to placeholders generically (e.g., 'the Borrower') without inventing personal details.\n"
             "1. Extract exact Principal Amount (number), APR/Interest Rate (number, e.g. 14.5), and Loan Term in months (integer).\n"
             "2. Identify Currency (ISO 3-letter code, e.g. INR, USD, EUR, GBP, JPY, CAD, AUD, CHF, BRL, SGD, AED, CNY) and currency symbol. Default to INR and ₹ if not specified.\n"
             "3. Identify 3 'Hidden Gotchas' or predatory fine-print terms (prepayment penalties, surge default rates, arbitration mandates).\n"
@@ -53,21 +57,33 @@ class GeminiService:
             )
         return contents
 
+    def _build_generate_config(self, model_name: str) -> types.GenerateContentConfig:
+        """
+        Builds structured output config tailored per model family.
+        Flash-lite models reject thinking_config(thinking_budget=0) with 400 INVALID_ARGUMENT.
+        """
+        config_kwargs = dict(
+            response_mime_type="application/json",
+            response_schema=ExtractedContractTerms,
+            temperature=0.1,
+        )
+        if "lite" not in model_name.lower():
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        return types.GenerateContentConfig(**config_kwargs)
+
     @retry(
         stop=stop_after_attempt(2),
-        wait=wait_exponential(multiplier=1.2, min=1, max=3),
+        wait=wait_exponential(multiplier=1.0, min=0.5, max=2),
         reraise=True,
     )
     async def _generate_with_retry(self, model_name: str, contents: list) -> ExtractedContractTerms:
-        response = await self.client.aio.models.generate_content(
-            model=model_name,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=ExtractedContractTerms,
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
-                temperature=0.1,
+        response = await asyncio.wait_for(
+            self.client.aio.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=self._build_generate_config(model_name),
             ),
+            timeout=PER_MODEL_TIMEOUT_SECONDS,
         )
         if not response.text:
             raise ValueError(f"Empty response received from model {model_name}")
@@ -114,15 +130,13 @@ class GeminiService:
         for model_name in self.models:
             try:
                 logger.info(f"Invoking Gemini streaming model: {model_name}")
-                response_stream = await self.client.aio.models.generate_content_stream(
-                    model=model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=ExtractedContractTerms,
-                        thinking_config=types.ThinkingConfig(thinking_budget=0),
-                        temperature=0.1,
+                response_stream = await asyncio.wait_for(
+                    self.client.aio.models.generate_content_stream(
+                        model=model_name,
+                        contents=contents,
+                        config=self._build_generate_config(model_name),
                     ),
+                    timeout=PER_MODEL_TIMEOUT_SECONDS,
                 )
                 async for chunk in response_stream:
                     if chunk.text:

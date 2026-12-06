@@ -4,6 +4,9 @@ const rawBackendUrl = process.env.BACKEND_URL || "http://127.0.0.1:8000";
 const BACKEND_URL = rawBackendUrl.replace(/\/+$/, "");
 
 const nextConfig: NextConfig = {
+  experimental: {
+    proxyTimeout: 120000,
+  },
   async rewrites() {
     return [
       {

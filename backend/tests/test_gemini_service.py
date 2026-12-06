@@ -146,3 +146,13 @@ def test_analyze_document_all_models_fail():
         ))
 
     assert "All Gemini models exhausted" in str(exc_info.value)
+
+
+def test_build_generate_config_skips_thinking_for_lite_models():
+    service = GeminiService()
+    lite_cfg = service._build_generate_config("gemini-3.5-flash-lite")
+    std_cfg = service._build_generate_config("gemini-3.5-flash")
+
+    assert lite_cfg.thinking_config is None
+    assert std_cfg.thinking_config is not None
+    assert std_cfg.thinking_config.thinking_budget == 0

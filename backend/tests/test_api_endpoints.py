@@ -113,3 +113,71 @@ def test_cors_headers_and_preflight():
     )
     assert response.status_code == 200
     assert response.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+
+def test_analyze_text_rejects_short_text():
+    response = client.post("/api/analyze/text", json={"text": "tiny"})
+    assert response.status_code == 400
+    assert "too short" in response.json()["detail"].lower()
+
+
+def test_analyze_text_success():
+    mock_audit = AuditResponse(
+        principal=250000.0,
+        currency="INR",
+        currencySymbol="₹",
+        apr=12.0,
+        termMonths=24,
+        gotchas=["Foreclosure penalty of 3%"],
+        plainEnglishSummary="[PERSON_1] borrows ₹2,50,000 at 12% APR for 24 months.",
+        totalPayback=282441.0,
+        monthlyPayment=11768.37,
+        totalInterest=32441.0,
+        schedule=[ScheduleItem(name="Month 24", Interest=32441.0, Principal=250000.0, Remaining=0.0)]
+    )
+
+    with patch("app.api.v1.endpoints.analyze.audit_service.process_text", new_callable=AsyncMock) as mock_process_text:
+        mock_process_text.return_value = mock_audit
+
+        scrubbed_payload = {
+            "text": "Loan Agreement for [PERSON_1] ([PAN_1]). Principal: INR 250000, APR: 12%, Term: 24 months."
+        }
+        response = client.post("/api/analyze/text", json=scrubbed_payload)
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["principal"] == 250000.0
+        assert "[PERSON_1]" in data["plainEnglishSummary"]
+        mock_process_text.assert_awaited_once_with(scrubbed_payload["text"])
+
+
+def test_analyze_text_stream_success():
+    async def mock_stream(_text: str):
+        yield {"type": "status", "message": "Auditing locally scrubbed text via zero-PII pipeline..."}
+        yield {"type": "token", "chunk": "{\"principal\": 100000}"}
+        yield {
+            "type": "complete",
+            "data": {
+                "principal": 100000.0,
+                "currency": "USD",
+                "currencySymbol": "$",
+                "apr": 8.0,
+                "termMonths": 12,
+                "gotchas": ["Late fee $35"],
+                "plainEnglishSummary": "Loan of $100,000 for [PERSON_1].",
+                "totalPayback": 104386.0,
+                "monthlyPayment": 8698.84,
+                "totalInterest": 4386.0,
+                "schedule": [{"name": "Month 12", "Interest": 4386.0, "Principal": 100000.0, "Remaining": 0.0}],
+            },
+        }
+
+    with patch("app.api.v1.endpoints.analyze.audit_service.process_text_stream", side_effect=mock_stream):
+        response = client.post(
+            "/api/analyze/text/stream",
+            json={"text": "Redacted agreement for [PERSON_1]: $100,000 at 8% APR for 12 months."}
+        )
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers.get("content-type", "")
+        assert '"type": "complete"' in response.text
+        assert '"principal": 100000.0' in response.text

@@ -18,6 +18,8 @@ import {
   Moon,
   Coins,
   ExternalLink,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -36,6 +38,13 @@ import {
   formatCompactCurrency,
   adaptSummaryCurrency,
 } from "@/lib/currencies";
+import {
+  redactPII,
+  restorePII,
+  RedactionResult,
+} from "@/lib/piiRedactor";
+import { extractTextFromPDF } from "@/lib/pdfExtractor";
+import { PiiPreviewModal } from "@/components/PiiPreviewModal";
 
 export type { CurrencyConfig };
 export {
@@ -149,7 +158,12 @@ export default function Home() {
   const [fileName, setFileName] = useState<string | null>(null);
   const [isCurrencyInfoOpen, setIsCurrencyInfoOpen] = useState(false);
   const [streamStatus, setStreamStatus] = useState<string>("Initializing forensic audit...");
-  const [streamBuffer, setStreamBuffer] = useState<string>("");
+  const [redactionResult, setRedactionResult] = useState<RedactionResult | null>(null);
+  const [scrubbedTextDraft, setScrubbedTextDraft] = useState<string>("");
+  const [reviewBeforeSend, setReviewBeforeSend] = useState<boolean>(false);
+  const [piiModalMode, setPiiModalMode] = useState<"pre-analyze" | "inspect" | null>(null);
+  const [restoreLocalPii, setRestoreLocalPii] = useState<boolean>(false);
+  const [pendingScannedFile, setPendingScannedFile] = useState<File | null>(null);
 
   // Synchronize theme with localStorage and root DOM (Primary: Light Mode, Primary Currency: INR)
   useEffect(() => {
@@ -188,157 +202,228 @@ export default function Home() {
     localStorage.setItem("truecost_currency", newCode);
   };
 
+  const applyAuditResult = (result: AnalysisResult) => {
+    setAnalysis(result);
+    if (result.currency) {
+      const found = SUPPORTED_CURRENCIES.find(
+        (c) => c.code.toUpperCase() === String(result.currency).toUpperCase()
+      );
+      if (found) {
+        handleCurrencyChange(found.code);
+      }
+    }
+  };
+
+  const executeAuditRequest = async (
+    streamEndpoint: string,
+    fallbackEndpoint: string,
+    createInit: () => RequestInit
+  ) => {
+    let completedResult: AnalysisResult | null = null;
+    let streamFailed = false;
+    let streamErrorDetail: string | null = null;
+
+    try {
+      const response = await fetch(streamEndpoint, createInit());
+
+      if (!response.ok || !response.body) {
+        streamFailed = true;
+      } else {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let pendingChunk = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          pendingChunk += decoder.decode(value, { stream: true });
+          const lines = pendingChunk.split("\n\n");
+          pendingChunk = lines.pop() || "";
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith("data:")) continue;
+
+            const jsonPayload = trimmed.replace(/^data:\s*/, "");
+            let parsedEvent: { type?: string; message?: string; data?: AnalysisResult } | null = null;
+            try {
+              parsedEvent = JSON.parse(jsonPayload);
+            } catch {
+              continue;
+            }
+
+            if (parsedEvent?.type === "status" && parsedEvent.message) {
+              setStreamStatus(parsedEvent.message);
+            } else if (parsedEvent?.type === "complete" && parsedEvent.data) {
+              completedResult = parsedEvent.data;
+              applyAuditResult(completedResult);
+            } else if (parsedEvent?.type === "error") {
+              streamErrorDetail = parsedEvent.message || "Streaming analysis failed.";
+              streamFailed = true;
+              break;
+            }
+          }
+          if (streamFailed) break;
+        }
+      }
+    } catch (streamErr) {
+      console.warn("Streaming connection error, falling back to standard API:", streamErr);
+      streamFailed = true;
+    }
+
+    if (!completedResult || streamFailed) {
+      setStreamStatus("Connecting to standard analysis engine...");
+      let fallbackRes: Response;
+      try {
+        fallbackRes = await fetch(fallbackEndpoint, createInit());
+      } catch (networkErr: unknown) {
+        if (streamErrorDetail) {
+          throw new Error(streamErrorDetail);
+        }
+        throw networkErr;
+      }
+
+      if (!fallbackRes.ok) {
+        let errDetail = `HTTP ${fallbackRes.status} (${fallbackRes.statusText || "Server Error"})`;
+        try {
+          const errorData = await fallbackRes.json();
+          errDetail = errorData.error || errorData.detail || errDetail;
+        } catch {
+          const rawText = await fallbackRes.text().catch(() => "");
+          if (rawText) errDetail += `: ${rawText.slice(0, 150)}`;
+        }
+
+        if (fallbackRes.status === 504 || fallbackRes.status === 502) {
+          throw new Error(
+            `Backend waking up or timed out (${errDetail}). If your Render service was idle, it may take 45-60s to wake up on the free tier. Please retry in a moment.`
+          );
+        } else if (fallbackRes.status === 404) {
+          throw new Error(
+            `Backend route not found (404). Ensure your latest backend with ${fallbackEndpoint} is deployed on Render and BACKEND_URL in Vercel has no trailing slash.`
+          );
+        } else {
+          throw new Error(errDetail);
+        }
+      }
+
+      const fallbackData = (await fallbackRes.json()) as AnalysisResult;
+      applyAuditResult(fallbackData);
+    }
+  };
+
+  const formatAuditError = (err: unknown): string => {
+    let message =
+      err instanceof Error
+        ? err.message
+        : "Analysis failed. Please check your PDF and try again.";
+
+    if (message.includes("Failed to fetch") || message.includes("NetworkError")) {
+      message =
+        "Network Error: Unable to reach backend server. Ensure FastAPI is running on port 8000 locally (npm.cmd run dev:all) or check your Vercel BACKEND_URL & active Render service.";
+    }
+    return message;
+  };
+
+  const analyzeScrubbedText = async (scrubbedText: string, redactedCount: number) => {
+    setLoading(true);
+    setAnalysis(null);
+    setError(null);
+    setPiiModalMode(null);
+    setPendingScannedFile(null);
+    setStreamStatus(
+      redactedCount > 0
+        ? `Redacted ${redactedCount} PII item${redactedCount === 1 ? "" : "s"} locally • Auditing scrubbed contract...`
+        : "Zero PII found • Auditing scrubbed text in volatile RAM..."
+    );
+
+    try {
+      await executeAuditRequest("/api/analyze/text/stream", "/api/analyze/text", () => ({
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: scrubbedText }),
+      }));
+    } catch (err: unknown) {
+      const formatted = formatAuditError(err);
+      console.warn("Scrubbed text analysis failed:", formatted);
+      setError(formatted);
+      setAnalysis(null);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleProceedScannedVision = async () => {
+    if (!pendingScannedFile) return;
+    const file = pendingScannedFile;
+
+    setLoading(true);
+    setAnalysis(null);
+    setError(null);
+    setRedactionResult(null);
+    setPendingScannedFile(null);
+    setStreamStatus("Running Multimodal Vision audit on scanned PDF in volatile RAM...");
+
+    try {
+      await executeAuditRequest("/api/analyze/stream", "/api/analyze", () => {
+        const formData = new FormData();
+        formData.append("file", file);
+        return { method: "POST", body: formData };
+      });
+    } catch (err: unknown) {
+      const formatted = formatAuditError(err);
+      console.warn("Vision PDF analysis failed:", formatted);
+      setError(formatted);
+      setAnalysis(null);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleFile = async (file: File) => {
     if (!file) return;
 
-    if (file.type !== "application/pdf" && !file.name.endsWith(".pdf")) {
+    if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) {
       setError("Please upload a valid PDF document.");
       return;
     }
 
-    // Immediately trigger fullscreen loading stage
     setLoading(true);
     setAnalysis(null);
     setError(null);
     setFileName(file.name);
-    setStreamBuffer("");
-    setStreamStatus("Scanning loan agreement & decompiling repayment schedule in volatile RAM...");
+    setRedactionResult(null);
+    setScrubbedTextDraft("");
+    setRestoreLocalPii(false);
+    setPendingScannedFile(null);
+    setStreamStatus("Extracting PDF text & running 2-layer local PII redaction in browser...");
 
     try {
-      const formData = new FormData();
-      formData.append("file", file);
+      const extracted = await extractTextFromPDF(file);
 
-      // 1. First attempt Server-Sent Events (SSE) streaming endpoint
-      let completedResult: AnalysisResult | null = null;
-      let streamFailed = false;
-
-      try {
-        const response = await fetch("/api/analyze/stream", {
-          method: "POST",
-          body: formData,
-        });
-
-        if (!response.ok) {
-          let errDetail = `HTTP ${response.status} (${response.statusText || "Server Error"})`;
-          try {
-            const errorData = await response.json();
-            errDetail = errorData.error || errorData.detail || errDetail;
-          } catch {
-            const rawText = await response.text().catch(() => "");
-            if (rawText) errDetail += `: ${rawText.slice(0, 120)}`;
-          }
-          console.warn("Streaming endpoint failed, falling back to standard endpoint:", errDetail);
-          streamFailed = true;
-        } else if (!response.body) {
-          streamFailed = true;
-        } else {
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let pendingChunk = "";
-
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-
-            pendingChunk += decoder.decode(value, { stream: true });
-            const lines = pendingChunk.split("\n\n");
-            pendingChunk = lines.pop() || "";
-
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed.startsWith("data:")) continue;
-
-              const jsonPayload = trimmed.replace(/^data:\s*/, "");
-              try {
-                const event = JSON.parse(jsonPayload);
-                if (event.type === "status") {
-                  setStreamStatus(event.message);
-                } else if (event.type === "token") {
-                  setStreamBuffer((prev) => prev + event.chunk);
-                } else if (event.type === "complete") {
-                  completedResult = event.data as AnalysisResult;
-                  setAnalysis(completedResult);
-                  if (completedResult.currency) {
-                    const found = SUPPORTED_CURRENCIES.find(
-                      (c) => c.code.toUpperCase() === String(completedResult?.currency).toUpperCase()
-                    );
-                    if (found) {
-                      handleCurrencyChange(found.code);
-                    }
-                  }
-                } else if (event.type === "error") {
-                  throw new Error(event.message || "Streaming analysis failed.");
-                }
-              } catch (e: unknown) {
-                if (e instanceof Error && e.message.includes("Streaming analysis failed")) {
-                  throw e;
-                }
-              }
-            }
-          }
-        }
-      } catch (streamErr) {
-        console.warn("Streaming connection error, falling back to standard API:", streamErr);
-        streamFailed = true;
+      if (!extracted.isDigital) {
+        // Scanned / image-only PDF: pause and ask before transmitting raw PDF images
+        setPendingScannedFile(file);
+        setLoading(false);
+        return;
       }
 
-      // 2. Fallback: If streaming failed or didn't emit complete event, use traditional endpoint
-      if (!completedResult || streamFailed) {
-        setStreamStatus("Connecting to standard analysis engine...");
-        const fallbackRes = await fetch("/api/analyze", {
-          method: "POST",
-          body: formData,
-        });
+      const scrubbed = redactPII(extracted.text);
+      setRedactionResult(scrubbed);
+      setScrubbedTextDraft(scrubbed.redactedText);
 
-        if (!fallbackRes.ok) {
-          let errDetail = `HTTP ${fallbackRes.status} (${fallbackRes.statusText || "Server Error"})`;
-          try {
-            const errorData = await fallbackRes.json();
-            errDetail = errorData.error || errorData.detail || errDetail;
-          } catch {
-            const rawText = await fallbackRes.text().catch(() => "");
-            if (rawText) errDetail += `: ${rawText.slice(0, 150)}`;
-          }
-
-          if (fallbackRes.status === 504 || fallbackRes.status === 502) {
-            throw new Error(
-              `Backend waking up or timed out (${errDetail}). If your Render service was idle, it may take 45-60s to wake up on the free tier. Please retry in a moment.`
-            );
-          } else if (fallbackRes.status === 404) {
-            throw new Error(
-              `Backend route not found (404). Check that BACKEND_URL in Vercel environment variables points to your Render backend (without trailing slash).`
-            );
-          } else {
-            throw new Error(errDetail);
-          }
-        }
-
-        const fallbackData = await fallbackRes.json();
-        setAnalysis(fallbackData);
-        if (fallbackData.currency) {
-          const found = SUPPORTED_CURRENCIES.find(
-            (c) => c.code.toUpperCase() === String(fallbackData.currency).toUpperCase()
-          );
-          if (found) {
-            handleCurrencyChange(found.code);
-          }
-        }
+      if (reviewBeforeSend) {
+        setLoading(false);
+        setPiiModalMode("pre-analyze");
+        return;
       }
+
+      await analyzeScrubbedText(scrubbed.redactedText, scrubbed.totalRedacted);
     } catch (err: unknown) {
-      console.error("Analysis failed:", err);
-      let message =
-        err instanceof Error
-          ? err.message
-          : "Analysis failed. Please check your PDF and try again.";
-
-      if (message.includes("Failed to fetch") || message.includes("NetworkError")) {
-        message =
-          "Network Error: Unable to reach backend server. Please verify your Vercel BACKEND_URL environment variable and ensure your Render service is active.";
-      }
-
-      setError(message);
+      const formatted = formatAuditError(err);
+      console.warn("Local extraction or analysis failed:", formatted);
+      setError(formatted);
       setAnalysis(null);
-    } finally {
       setLoading(false);
     }
   };
@@ -347,7 +432,9 @@ export default function Home() {
     setLoading(true);
     setError(null);
     setFileName("Sample-Auto-Loan-Agreement.pdf");
-    setStreamBuffer("");
+    setRedactionResult(null);
+    setRestoreLocalPii(false);
+    setPendingScannedFile(null);
     setStreamStatus("Scanning loan agreement & decompiling repayment schedule in volatile RAM...");
 
     setTimeout(() => {
@@ -361,6 +448,11 @@ export default function Home() {
     setAnalysis(null);
     setError(null);
     setFileName(null);
+    setRedactionResult(null);
+    setScrubbedTextDraft("");
+    setPiiModalMode(null);
+    setRestoreLocalPii(false);
+    setPendingScannedFile(null);
     setLoading(false);
   };
 
@@ -634,6 +726,16 @@ export default function Home() {
               </p>
             )}
 
+            {redactionResult && (
+              <div className="mb-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-mono font-semibold border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
+                <ShieldCheck size={13} />
+                <span>
+                  Redacted {redactionResult.totalRedacted} PII item
+                  {redactionResult.totalRedacted === 1 ? "" : "s"} locally before sending
+                </span>
+              </div>
+            )}
+
             {/* Single Clean Typewriter Stream Status */}
             <div
               className={`w-full p-4 rounded-2xl border text-sm font-semibold leading-relaxed min-h-[56px] flex items-center justify-center ${
@@ -643,7 +745,7 @@ export default function Home() {
               }`}
             >
               <TypewriterText
-                text="Scanning loan agreement & decompiling repayment schedule in volatile RAM..."
+                text={streamStatus}
                 speed={14}
                 delay={50}
               />
@@ -727,6 +829,7 @@ export default function Home() {
                   className="hidden"
                   onChange={(e) => {
                     const selected = e.target.files?.[0];
+                    e.target.value = "";
                     if (selected) handleFile(selected);
                   }}
                 />
@@ -797,46 +900,90 @@ export default function Home() {
                       </button>
                     )}
                   </div>
+
+                  {/* Zero-Cost Local PII Scrubbing & Preview Toggle */}
+                  <div
+                    className="pt-2 flex flex-wrap items-center justify-center gap-2 text-[11px]"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-mono font-semibold border ${
+                        isDark
+                          ? "bg-emerald-950/50 border-emerald-500/35 text-emerald-300"
+                          : "bg-emerald-50 border-emerald-200 text-emerald-700"
+                      }`}
+                    >
+                      <ShieldCheck size={12} />
+                      <span>Local PII Redactor Ready (Regex + NLP)</span>
+                    </span>
+
+                    <label
+                      htmlFor="review-scrubbed-toggle"
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-semibold cursor-pointer select-none transition-colors ${
+                        reviewBeforeSend
+                          ? isDark
+                            ? "bg-cyan-950/70 border-cyan-500/50 text-cyan-200"
+                            : "bg-blue-50 border-blue-300 text-blue-800"
+                          : isDark
+                          ? "bg-zinc-900 border-zinc-700 text-zinc-300 hover:border-zinc-600"
+                          : "bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-300"
+                      }`}
+                    >
+                      <input
+                        id="review-scrubbed-toggle"
+                        type="checkbox"
+                        checked={reviewBeforeSend}
+                        onChange={(e) => setReviewBeforeSend(e.target.checked)}
+                        className="accent-emerald-500 size-3 rounded cursor-pointer"
+                      />
+                      <span>Preview Redacted Text before Analyze</span>
+                    </label>
+                  </div>
                 </div>
               </div>
             </div>
 
-            {/* Typewriter Stream Output & Loading Notification Inline */}
-            {loading && (
+            {/* Scanned / Non-Digital PDF Privacy Guard Banner */}
+            {pendingScannedFile && (
               <div
-                className={`w-full max-w-xl p-3 rounded-xl border backdrop-blur-md shadow-sm transition-all ${
+                className={`w-full max-w-xl p-4 rounded-2xl border flex flex-col gap-2.5 text-xs ${
                   isDark
-                    ? "bg-zinc-900/90 border-purple-500/30 text-white shadow-[0_0_25px_rgba(168,85,247,0.15)]"
-                    : "bg-white border-blue-100 text-slate-900 shadow-xs"
+                    ? "bg-amber-950/35 border-amber-500/40 text-amber-100"
+                    : "bg-amber-50 border-amber-300 text-amber-950"
                 }`}
+                role="alert"
               >
-                <div className="flex items-center gap-2.5 pb-2 border-b border-slate-100 dark:border-zinc-800">
-                  <div
-                    className={`size-3.5 border-2 border-t-transparent rounded-full animate-spin shrink-0 ${
-                      isDark ? "border-cyan-400" : "border-blue-600"
-                    }`}
-                  />
-                  <span className="font-semibold text-xs text-slate-800 dark:text-zinc-200">
-                    {streamStatus}
-                  </span>
-                  <span
-                    className={`ml-auto text-[10px] font-mono px-1.5 py-0.5 rounded ${
-                      isDark ? "bg-cyan-950/80 text-cyan-300" : "bg-blue-50 text-blue-700"
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="size-4 text-amber-500 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">
+                      Scanned Image PDF Detected ({pendingScannedFile.name})
+                    </p>
+                    <p className="mt-0.5 text-[11px] opacity-90 leading-relaxed font-medium">
+                      No embedded text layer was found locally in your browser, so local text-level PII redaction cannot mask names or IDs inside flat images.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPendingScannedFile(null)}
+                    className={`px-3 py-1.5 rounded-lg font-semibold border cursor-pointer ${
+                      isDark
+                        ? "bg-zinc-900 border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                        : "bg-white border-slate-300 text-slate-700 hover:bg-slate-100"
                     }`}
                   >
-                    SSE_STREAMING
-                  </span>
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleProceedScannedVision}
+                    className="px-3 py-1.5 rounded-lg font-bold bg-amber-600 hover:bg-amber-500 text-white cursor-pointer"
+                  >
+                    Proceed with Multimodal Vision
+                  </button>
                 </div>
-
-                {/* Real-time Token Typewriter Output Window */}
-                {streamBuffer && (
-                  <div className="mt-2 p-2 rounded-lg bg-slate-900 text-cyan-300 font-mono text-[11px] max-h-24 overflow-y-auto leading-relaxed border border-slate-800 scrollbar-thin">
-                    <pre className="whitespace-pre-wrap break-all font-mono">
-                      {streamBuffer}
-                      <span className="inline-block w-1.5 h-3.5 bg-cyan-400 animate-pulse ml-0.5 align-middle" />
-                    </pre>
-                  </div>
-                )}
               </div>
             )}
 
@@ -938,22 +1085,14 @@ export default function Home() {
              ========================================================== */
           <div className="w-full flex flex-col justify-between h-full gap-2.5 my-auto">
             {/* Top Toolbar Strip (Height: 38px) */}
-            <div className="flex items-center justify-between px-1">
-              <div className="flex items-center gap-2">
-                {loading ? (
-                  <div
-                    className={`size-3.5 border-2 border-t-transparent rounded-full animate-spin shrink-0 ${
-                      isDark ? "border-cyan-400" : "border-blue-600"
-                    }`}
-                  />
-                ) : (
-                  <CheckCircle2
-                    size={16}
-                    className={isDark ? "text-cyan-400" : "text-blue-600"}
-                  />
-                )}
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <CheckCircle2
+                  size={16}
+                  className={isDark ? "text-cyan-400" : "text-blue-600"}
+                />
                 <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white tracking-tight">
-                  {loading ? "Streaming Live Contract Audit..." : "Contract Audit Overview"}
+                  Contract Audit Overview
                 </h2>
                 <span
                   className={`text-[10px] font-mono px-2 py-0.5 rounded-md border ${
@@ -962,8 +1101,48 @@ export default function Home() {
                       : "bg-blue-50 border-blue-200 text-blue-700"
                   }`}
                 >
-                  {loading ? streamStatus : `Detected: ${selectedCurrency}`}
+                  Detected: {selectedCurrency}
                 </span>
+
+                {redactionResult && (
+                  <button
+                    type="button"
+                    id="preview-redacted-text-btn"
+                    onClick={() => setPiiModalMode("inspect")}
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-mono font-semibold px-2.5 py-0.5 rounded-full border cursor-pointer transition-colors ${
+                      isDark
+                        ? "bg-emerald-950/60 border-emerald-500/40 text-emerald-300 hover:bg-emerald-900/60"
+                        : "bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100"
+                    }`}
+                  >
+                    <ShieldCheck size={12} />
+                    <span>
+                      Redacted {redactionResult.totalRedacted} PII item
+                      {redactionResult.totalRedacted === 1 ? "" : "s"} locally • Preview Scrubbed Text
+                    </span>
+                  </button>
+                )}
+
+                {redactionResult && redactionResult.totalRedacted > 0 && (
+                  <button
+                    type="button"
+                    id="restore-local-pii-btn"
+                    onClick={() => setRestoreLocalPii((prev) => !prev)}
+                    title="Toggle local placeholder restoration inside your browser only"
+                    className={`inline-flex items-center gap-1 text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md border cursor-pointer transition-colors ${
+                      restoreLocalPii
+                        ? isDark
+                          ? "bg-amber-950/60 border-amber-500/40 text-amber-200"
+                          : "bg-amber-50 border-amber-300 text-amber-800"
+                        : isDark
+                        ? "bg-zinc-900 border-zinc-700 text-zinc-300 hover:text-white"
+                        : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    {restoreLocalPii ? <EyeOff size={11} /> : <Eye size={11} />}
+                    <span>{restoreLocalPii ? "Re-mask PII" : "Restore Local PII"}</span>
+                  </button>
+                )}
               </div>
 
               <button
@@ -1024,7 +1203,14 @@ export default function Home() {
 
                     <p className="text-xs text-slate-200 leading-relaxed min-h-[34px] font-medium">
                       <TypewriterText
-                        text={adaptSummaryCurrency(analysis.plainEnglishSummary, selectedCurrency)}
+                        text={
+                          restoreLocalPii && redactionResult
+                            ? restorePII(
+                                adaptSummaryCurrency(analysis.plainEnglishSummary, selectedCurrency),
+                                redactionResult.redactionMap
+                              )
+                            : adaptSummaryCurrency(analysis.plainEnglishSummary, selectedCurrency)
+                        }
                         speed={12}
                         delay={100}
                       />
@@ -1073,7 +1259,12 @@ export default function Home() {
                     </div>
 
                     <ul className="space-y-2 mt-2">
-                      {(analysis.gotchas ?? []).slice(0, 3).map((gotcha, index) => (
+                      {(analysis.gotchas ?? []).slice(0, 3).map((gotcha, index) => {
+                        const displayGotcha =
+                          restoreLocalPii && redactionResult
+                            ? restorePII(gotcha, redactionResult.redactionMap)
+                            : gotcha;
+                        return (
                         <li
                           key={index}
                           className="flex items-start gap-2 text-xs sm:text-[13px] text-slate-800 dark:text-zinc-100 leading-snug font-medium"
@@ -1089,14 +1280,15 @@ export default function Home() {
                           </span>
                           <span className="line-clamp-2 text-slate-800 dark:text-zinc-100">
                             <TypewriterText
-                              text={gotcha}
+                              text={displayGotcha}
                               speed={10}
                               delay={350 + index * 400}
                               className="dark:text-zinc-100"
                             />
                           </span>
                         </li>
-                      ))}
+                        );
+                      })}
                     </ul>
                   </div>
 
@@ -1145,8 +1337,8 @@ export default function Home() {
                 </div>
 
                 {/* Geometric Chart Canvas - Pixel calibrated for zero overflow */}
-                <div className="w-full h-[220px] sm:h-[260px] lg:h-[280px]">
-                  <ResponsiveContainer width="100%" height="100%">
+                <div className="w-full h-[220px] sm:h-[260px] lg:h-[280px] min-w-0">
+                  <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={220}>
                     <AreaChart
                       data={analysis.schedule}
                       margin={{ top: 8, right: 8, left: -14, bottom: 0 }}
@@ -1246,6 +1438,32 @@ export default function Home() {
           </div>
         )}
       </main>
+
+      {/* Local PII Redaction Inspection & Pre-Send Edit Modal */}
+      {redactionResult && piiModalMode && (
+        <PiiPreviewModal
+          isOpen={true}
+          isDark={isDark}
+          mode={piiModalMode}
+          fileName={fileName}
+          redaction={redactionResult}
+          editableText={scrubbedTextDraft || redactionResult.redactedText}
+          onEditableTextChange={
+            piiModalMode === "pre-analyze" ? setScrubbedTextDraft : undefined
+          }
+          onConfirmAnalyze={
+            piiModalMode === "pre-analyze"
+              ? () => {
+                  const finalText = scrubbedTextDraft.trim();
+                  if (finalText) {
+                    void analyzeScrubbedText(finalText, redactionResult.totalRedacted);
+                  }
+                }
+              : undefined
+          }
+          onClose={() => setPiiModalMode(null)}
+        />
+      )}
 
       {/* Geometric Compact Footer (Height: 36px) */}
       <footer className="w-full shrink-0 border-t border-slate-200/80 dark:border-zinc-850 bg-white/80 dark:bg-zinc-950/80 py-2 text-xs text-slate-600 dark:text-zinc-400 font-medium backdrop-blur-md transition-colors duration-300">

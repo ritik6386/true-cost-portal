@@ -19,6 +19,12 @@ class ExtractedContractTerms(BaseModel):
     gotchas: List[str] = Field(..., min_length=1, description="3 hidden predatory clauses, penalties, or arbitration terms")
     plainEnglishSummary: str = Field(..., description="Clear 2-sentence executive summary of payback terms")
 
+class TextAuditRequest(BaseModel):
+    """
+    Request payload for analyzing locally extracted and PII-redacted contract text.
+    """
+    text: str = Field(..., min_length=1, description="Scrubbed contract text with local PII placeholders")
+
 class AuditResponse(BaseModel):
     """
     Complete forensic audit response returned by the API to the frontend.

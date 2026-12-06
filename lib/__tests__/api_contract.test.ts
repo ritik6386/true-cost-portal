@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   formatCurrency,
   formatCompactCurrency,
@@ -7,6 +9,11 @@ import {
   SUPPORTED_CURRENCIES,
 } from '../currencies.ts';
 import nextConfig from '../../next.config.ts';
+
+test('Integration Contract: PDF.js worker asset exists in public/ for offline/Vercel bundling', () => {
+  const workerPath = path.resolve(process.cwd(), 'public', 'pdf.worker.min.mjs');
+  assert.ok(fs.existsSync(workerPath), 'public/pdf.worker.min.mjs must exist for browser PDF extraction');
+});
 
 test('Integration Contract: next.config.ts correctly proxies /api to FastAPI backend', async () => {
   assert.ok(typeof nextConfig.rewrites === 'function', 'rewrites should be a function');
